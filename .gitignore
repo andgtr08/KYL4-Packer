@@ -1,4 +1,6 @@
 cmake-build-*/
+build/
+build-*/
 .idea
 
 # Visual Studio

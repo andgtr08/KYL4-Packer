@@ -6,8 +6,8 @@ endif()
 
 project("ZArchive"
     VERSION "0.1.2"
-    DESCRIPTION "Library for creating and reading zstd-compressed file archives"
-    HOMEPAGE_URL "https://github.com/Exzap/ZArchive"
+    DESCRIPTION "Library for creating LZ4-compressed KYL4 archives and reading ZArchive files"
+    HOMEPAGE_URL "https://github.com/andgtr08/KYL4-Packer"
 )
 
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
@@ -36,13 +36,31 @@ target_include_directories(zarchive
         $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
 )
 
-find_package(zstd MODULE REQUIRED) # MODULE because zstd::zstd is not defined upstream
-target_link_libraries(zarchive PRIVATE zstd::zstd)
+# KYL4 uses LZ4 HC blocks. Keep the original ZArchive reader compatible with
+# existing Zstandard archives. Compile the bundled LZ4 sources into the library
+# so consumers do not need a separate LZ4 installation.
+set(LZ4_SOURCE_DIR "${PROJECT_SOURCE_DIR}/third_party/lz4")
+target_sources(zarchive PRIVATE
+    "${LZ4_SOURCE_DIR}/lz4.c"
+    "${LZ4_SOURCE_DIR}/lz4hc.c"
+)
+target_include_directories(zarchive PRIVATE "${LZ4_SOURCE_DIR}")
+find_package(zstd MODULE QUIET)
+find_package(Threads REQUIRED)
+target_link_libraries(zarchive PRIVATE Threads::Threads)
+if (zstd_FOUND)
+    target_link_libraries(zarchive PRIVATE zstd::zstd)
+    target_compile_definitions(zarchive PRIVATE ZARCHIVE_HAS_ZSTD=1)
+    set(ZARCHIVE_PC_REQUIRES "libzstd")
+else()
+    message(STATUS "Zstandard not found; building KYL4 support without legacy ZArchive decompression")
+    set(ZARCHIVE_PC_REQUIRES "")
+endif()
 
 # standalone executable
 add_executable (zarchiveTool src/main.cpp)
 set_property(TARGET zarchiveTool PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-set_target_properties(zarchiveTool PROPERTIES OUTPUT_NAME "zarchive")
+set_target_properties(zarchiveTool PROPERTIES OUTPUT_NAME "KYL4-Packer")
 target_link_libraries(zarchiveTool PRIVATE zarchive)
 
 # install

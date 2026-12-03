@@ -248,6 +248,7 @@ namespace _ZARCHIVE
 	{
 		static inline uint32_t kMagic = 0x169f52d6;
 		static inline uint32_t kVersion1 = 0x61bf3a01; // also acts as an extended magic
+		static inline uint32_t kVersionKYL4 = 0x4b594c34; // KYL4 archive identifier
 
 		struct OffsetInfo
 		{
@@ -298,6 +299,7 @@ namespace _ZARCHIVE
 	};
 
 	static_assert(sizeof(Footer) == (16 * 6 + 32 + 8 + 4 + 4));
+	static_assert(sizeof(Footer) == 144);
 
 	static bool GetNextPathNode(std::string_view& pathParser, std::string_view& node)
 	{

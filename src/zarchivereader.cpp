@@ -3,8 +3,11 @@
 
 #include <fstream>
 
-#include <zstd.h>
+#include <lz4.h>
 #include <cassert>
+#ifdef ZARCHIVE_HAS_ZSTD
+#include <zstd.h>
+#endif
 
 static uint64_t _ifstream_getFileSize(std::ifstream& file)
 {
@@ -43,8 +46,12 @@ ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
 	// validate footer
 	if (footer.magic != _ZARCHIVE::Footer::kMagic)
 		return nullptr;
-	if (footer.version != _ZARCHIVE::Footer::kVersion1)
+	if (footer.version != _ZARCHIVE::Footer::kVersion1 && footer.version != _ZARCHIVE::Footer::kVersionKYL4)
 		return nullptr;
+#ifndef ZARCHIVE_HAS_ZSTD
+	if (footer.version == _ZARCHIVE::Footer::kVersion1)
+		return nullptr;
+#endif
 	if (footer.totalSize != fileSize)
 		return nullptr;
 	if (!footer.sectionCompressedData.IsWithinValidRange(fileSize) ||
@@ -86,13 +93,13 @@ ZArchiveReader* ZArchiveReader::OpenFromFile(const std::filesystem::path& path)
 	// read meta data
 	// todo
 
-	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size);
+	ZArchiveReader* cfs = new ZArchiveReader(std::move(file), std::move(offsetRecords), std::move(nameTable), std::move(fileTree), footer.sectionCompressedData.offset, footer.sectionCompressedData.size, footer.version == _ZARCHIVE::Footer::kVersionKYL4);
 	return cfs;
 }
 
-ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize) :
+ZArchiveReader::ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize, bool usesLz4) :
 	m_file(std::move(file)), m_offsetRecords(std::move(offsetRecords)), m_nameTable(std::move(nameTable)), m_fileTree(std::move(fileTree)),
-	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize)
+	m_compressedDataOffset(compressedDataOffset), m_compressedDataSize(compressedDataSize), m_usesLz4(usesLz4)
 {
 	m_blockCount = (uint64_t)m_offsetRecords.size() * _ZARCHIVE::ENTRIES_PER_OFFSETRECORD;
 	m_blockDecompressionBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
@@ -343,8 +350,17 @@ bool ZArchiveReader::LoadBlock(CacheBlock* block)
 	if (!_ifstream_readBytes(m_file, offset, m_blockDecompressionBuffer.data(), compressedSize))
 		return false;
 	// decompress
+	if (m_usesLz4)
+	{
+		int outputSize = LZ4_decompress_safe((const char*)m_blockDecompressionBuffer.data(), (char*)block->data, (int)compressedSize, (int)_ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+		return outputSize == (int)_ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+	}
+#ifdef ZARCHIVE_HAS_ZSTD
 	size_t outputSize = ZSTD_decompress(block->data, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, m_blockDecompressionBuffer.data(), compressedSize);
 	return outputSize == _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+#else
+	return false;
+#endif
 }
 
 // returns empty view on failure

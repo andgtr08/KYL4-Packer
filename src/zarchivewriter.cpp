@@ -1,22 +1,39 @@
-#include "zarchive/zarchivewriter.h"
+﻿#include "zarchive/zarchivewriter.h"
 #include "zarchive/zarchivecommon.h"
 
 #include <string>
 #include <string_view>
 #include <queue>
 
-#include <zstd.h>
+#include <lz4hc.h>
 
 #include "sha_256.h"
 
 #include <cassert>
 #include <algorithm>
+#include <stdexcept>
 
-ZArchiveWriter::ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx) : m_cbCtx(ctx), m_cbNewOutputFile(cbNewOutputFile), m_cbWriteOutputData(cbWriteOutputData)
+static std::vector<uint8_t> _compressKyl4Block(std::vector<uint8_t> block, int compressionLevel)
 {
-	cbNewOutputFile(-1, ctx);
+	const int inputSize = (int)_ZARCHIVE::COMPRESSED_BLOCK_SIZE;
+	const int maxCompressedSize = LZ4_compressBound(inputSize);
+	std::vector<uint8_t> compressed((size_t)maxCompressedSize);
+	int outputSize = LZ4_compress_HC((const char*)block.data(), (char*)compressed.data(), inputSize, maxCompressedSize, compressionLevel);
+	if (outputSize <= 0 || outputSize >= inputSize)
+		return block;
+	compressed.resize((size_t)outputSize);
+	return compressed;
+}
+
+ZArchiveWriter::ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx, int compressionLevel, size_t workerCount) : m_cbNewOutputFile(cbNewOutputFile), m_cbWriteOutputData(cbWriteOutputData), m_cbCtx(ctx), m_compressionLevel(compressionLevel), m_workerCount(workerCount)
+{
+	if (!cbNewOutputFile || !cbWriteOutputData || !cbNewOutputFile(-1, ctx) || compressionLevel < 3 || compressionLevel > 12 || workerCount == 0 || workerCount > 64)
+		m_outputFailed = true;
 	m_mainShaCtx = (struct Sha_256*)malloc(sizeof(struct Sha_256));
-	sha_256_init(m_mainShaCtx, m_integritySha);
+	if (!m_mainShaCtx)
+		m_outputFailed = true;
+	else
+		sha_256_init(m_mainShaCtx, m_integritySha);
 };
 
 ZArchiveWriter::~ZArchiveWriter()
@@ -55,6 +72,8 @@ ZArchiveWriter::PathNode* ZArchiveWriter::FindSubnodeByName(ZArchiveWriter::Path
 
 bool ZArchiveWriter::StartNewFile(const char* path)
 {
+	if (m_outputFailed || !path)
+		return false;
 	m_currentFileNode = nullptr;
 	std::string_view pathParser = path;
 	std::string_view filename;
@@ -73,6 +92,8 @@ bool ZArchiveWriter::StartNewFile(const char* path)
 
 bool ZArchiveWriter::MakeDir(const char* path, bool recursive)
 {
+	if (m_outputFailed || !path)
+		return false;
 	std::string_view pathParser = path;
 	while (!pathParser.empty() && (pathParser.back() == '/' || pathParser.back() == '\\'))
 		pathParser.remove_suffix(1);
@@ -122,7 +143,11 @@ uint32_t ZArchiveWriter::CreateNameEntry(std::string_view name)
 
 void ZArchiveWriter::OutputData(const void* data, size_t length)
 {
-	m_cbWriteOutputData(data, length, m_cbCtx);
+	if (m_outputFailed || !m_cbWriteOutputData(data, length, m_cbCtx))
+	{
+		m_outputFailed = true;
+		return;
+	}
 	m_currentCompressedWriteIndex += length;
 	// hash the data
 	if (m_mainShaCtx)
@@ -136,30 +161,84 @@ uint64_t ZArchiveWriter::GetCurrentOutputOffset() const
 
 void ZArchiveWriter::StoreBlock(const uint8_t* uncompressedData)
 {
-	// compress and store
-	uint64_t compressedWriteOffset = GetCurrentOutputOffset();
-	m_compressionBuffer.resize(ZSTD_compressBound(_ZARCHIVE::COMPRESSED_BLOCK_SIZE));
-	size_t outputSize = ZSTD_compress(m_compressionBuffer.data(), m_compressionBuffer.size(), uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE, 6);
-	assert(outputSize >= 0);
-	if (outputSize >= _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+	if (m_outputFailed)
+		return;
+	std::vector<uint8_t> block(uncompressedData, uncompressedData + _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+	const int compressionLevel = m_compressionLevel;
+	try
 	{
-		// store block uncompressed if it is equal or larger than the input after compression
-		outputSize = _ZARCHIVE::COMPRESSED_BLOCK_SIZE;
-		OutputData(uncompressedData, _ZARCHIVE::COMPRESSED_BLOCK_SIZE);
+		if (m_workerCount == 1)
+		{
+			std::promise<std::vector<uint8_t>> readyBlock;
+			m_pendingBlocks.emplace_back(readyBlock.get_future());
+			readyBlock.set_value(_compressKyl4Block(std::move(block), compressionLevel));
+		}
+		else
+		{
+			m_pendingBlocks.emplace_back(std::async(std::launch::async, [block = std::move(block), compressionLevel]() mutable
+			{
+				return _compressKyl4Block(std::move(block), compressionLevel);
+			}));
+		}
 	}
-	else
+	catch (...)
 	{
-		OutputData(m_compressionBuffer.data(), outputSize);
+		m_outputFailed = true;
+		return;
 	}
-	// add offset translation record
+	const size_t maxPending = m_workerCount;
+	if (m_pendingBlocks.size() >= maxPending)
+		FlushOnePendingBlock();
+}
+
+bool ZArchiveWriter::FlushOnePendingBlock()
+{
+	if (m_pendingBlocks.empty() || m_outputFailed)
+		return !m_outputFailed;
+	std::vector<uint8_t> block;
+	try
+	{
+		block = m_pendingBlocks.front().get();
+		m_pendingBlocks.pop_front();
+	}
+	catch (...)
+	{
+		m_outputFailed = true;
+		return false;
+	}
+	if (block.empty() || block.size() > _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
+	{
+		m_outputFailed = true;
+		return false;
+	}
 	if ((m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD) == 0)
-		m_compressionOffsetRecord.emplace_back().baseOffset = compressedWriteOffset;
-	m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)outputSize - 1;
+		m_compressionOffsetRecord.emplace_back().baseOffset = GetCurrentOutputOffset();
+	OutputData(block.data(), block.size());
+	if (m_outputFailed)
+		return false;
+	// add offset translation record
+	m_compressionOffsetRecord.back().size[m_numWrittenOffsetRecords % _ZARCHIVE::ENTRIES_PER_OFFSETRECORD] = (uint16_t)(block.size() - 1);
 	m_numWrittenOffsetRecords++;
+	return true;
+}
+
+bool ZArchiveWriter::FlushPendingBlocks()
+{
+	while (!m_pendingBlocks.empty())
+	{
+		if (!FlushOnePendingBlock())
+			return false;
+	}
+	return true;
 }
 
 void ZArchiveWriter::AppendData(const void* data, size_t size)
 {
+	if (m_outputFailed || (!data && size != 0))
+	{
+		m_outputFailed = true;
+		return;
+	}
 	size_t dataSize = size;
 	const uint8_t* input = (const uint8_t*)data;
 	while (size > 0)
@@ -171,6 +250,8 @@ void ZArchiveWriter::AppendData(const void* data, size_t size)
 		{
 			// if incoming data is block-aligned we can store it directly without memcpy to temporary buffer
 			StoreBlock(input);
+			if (m_outputFailed)
+				return;
 			input += bytesToCopy;
 			size -= bytesToCopy;
 			continue;
@@ -181,6 +262,8 @@ void ZArchiveWriter::AppendData(const void* data, size_t size)
 		if (m_currentWriteBuffer.size() == _ZARCHIVE::COMPRESSED_BLOCK_SIZE)
 		{
 			StoreBlock(m_currentWriteBuffer.data());
+			if (m_outputFailed)
+				return;
 			m_currentWriteBuffer.clear();
 		}
 	}
@@ -189,8 +272,10 @@ void ZArchiveWriter::AppendData(const void* data, size_t size)
 	m_currentInputOffset += dataSize;
 }
 
-void ZArchiveWriter::Finalize()
+bool ZArchiveWriter::Finalize()
 {
+	if (m_outputFailed)
+		return false;
 	m_currentFileNode = nullptr; // make sure the padding added below doesn't modify the active file
 	// flush write buffer by padding it to the length of a full block
 	if (!m_currentWriteBuffer.empty())
@@ -198,7 +283,11 @@ void ZArchiveWriter::Finalize()
 		std::vector<uint8_t> padBuffer;
 		padBuffer.resize(_ZARCHIVE::COMPRESSED_BLOCK_SIZE - m_currentWriteBuffer.size());
 		AppendData(padBuffer.data(), padBuffer.size());
+		if (m_outputFailed)
+			return false;
 	}
+	if (!FlushPendingBlocks())
+		return false;
 	m_footer.sectionCompressedData.offset = 0;
 	m_footer.sectionCompressedData.size = GetCurrentOutputOffset();
 	// pad to 8 byte
@@ -206,12 +295,19 @@ void ZArchiveWriter::Finalize()
 	{
 		uint8_t b = 0;
 		OutputData(&b, sizeof(uint8_t));
+		if (m_outputFailed)
+			return false;
 	}
 	WriteOffsetRecords();
+	if (m_outputFailed) return false;
 	WriteNameTable();
+	if (m_outputFailed) return false;
 	WriteFileTree();
+	if (m_outputFailed) return false;
 	WriteMetaData();
+	if (m_outputFailed) return false;
 	WriteFooter();
+	return !m_outputFailed;
 }
 
 void ZArchiveWriter::WriteOffsetRecords()
@@ -327,7 +423,7 @@ void ZArchiveWriter::WriteMetaData()
 void ZArchiveWriter::WriteFooter()
 {
 	m_footer.magic = _ZARCHIVE::Footer::kMagic;
-	m_footer.version = _ZARCHIVE::Footer::kVersion1;
+	m_footer.version = _ZARCHIVE::Footer::kVersionKYL4;
 	m_footer.totalSize = GetCurrentOutputOffset() + sizeof(_ZARCHIVE::Footer);
 
 	_ZARCHIVE::Footer tmp;
@@ -345,3 +441,4 @@ void ZArchiveWriter::WriteFooter()
 	_ZARCHIVE::Footer::Serialize(&m_footer, &tmp);
 	OutputData(&tmp, sizeof(_ZARCHIVE::Footer));
 }
+

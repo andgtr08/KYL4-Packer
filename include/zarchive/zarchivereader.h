@@ -60,7 +60,7 @@ private:
 	CacheBlock* m_lruChainLast;
 	std::unordered_map<uint64_t, CacheBlock*> m_blockLookup;
 
-	ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize);
+	ZArchiveReader(std::ifstream&& file, std::vector<_ZARCHIVE::CompressionOffsetRecord>&& offsetRecords, std::vector<uint8_t>&& nameTable, std::vector<_ZARCHIVE::FileDirectoryEntry>&& fileTree, uint64_t compressedDataOffset, uint64_t compressedDataSize, bool usesLz4);
 
 	CacheBlock* GetCachedBlock(uint64_t blockIndex);
 	CacheBlock* RecycleLRUBlock(uint64_t newBlockIndex);
@@ -78,6 +78,7 @@ private:
 	std::vector<_ZARCHIVE::FileDirectoryEntry> m_fileTree;
 	uint64_t m_compressedDataOffset;
 	uint64_t m_compressedDataSize;
+	bool m_usesLz4;
 	uint64_t m_blockCount;
 
 	std::vector<uint8_t> m_blockDecompressionBuffer;

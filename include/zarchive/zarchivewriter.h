@@ -4,6 +4,8 @@
 #include <vector>
 #include <string_view>
 #include <unordered_map>
+#include <deque>
+#include <future>
 
 #include "zarchivecommon.h"
 
@@ -27,16 +29,17 @@ class ZArchiveWriter
 	};
 
 public:
-	typedef void(*CB_NewOutputFile)(const int32_t partIndex, void* ctx);
-	typedef void(*CB_WriteOutputData)(const void* data, size_t length, void* ctx);
+	typedef bool(*CB_NewOutputFile)(const int32_t partIndex, void* ctx);
+	typedef bool(*CB_WriteOutputData)(const void* data, size_t length, void* ctx);
 
-	ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx);
+	ZArchiveWriter(CB_NewOutputFile cbNewOutputFile, CB_WriteOutputData cbWriteOutputData, void* ctx, int compressionLevel = 12, size_t workerCount = 1);
 	~ZArchiveWriter();
 
 	bool StartNewFile(const char* path); // creates a new virtual file and makes it active
 	void AppendData(const void* data, size_t size); // appends data to currently active file
 	bool MakeDir(const char* path, bool recursive = false);
-	void Finalize();
+	bool Finalize();
+	bool HasError() const { return m_outputFailed; }
 
 private:
 	PathNode* GetNodeByPath(PathNode* root, std::string_view path);
@@ -48,6 +51,8 @@ private:
 	uint64_t GetCurrentOutputOffset() const;
 
 	void StoreBlock(const uint8_t* uncompressedData);
+	bool FlushOnePendingBlock();
+	bool FlushPendingBlocks();
 
 	void WriteOffsetRecords();
 	void WriteNameTable();
@@ -70,9 +75,12 @@ private:
 	_ZARCHIVE::Footer m_footer;
 	// writes and compression
 	std::vector<uint8_t> m_currentWriteBuffer;
-	std::vector<uint8_t> m_compressionBuffer;
+	std::deque<std::future<std::vector<uint8_t>>> m_pendingBlocks;
+	int m_compressionLevel{ 12 };
+	size_t m_workerCount{ 1 };
 	uint64_t m_currentCompressedWriteIndex{ 0 }; // output file write index
 	uint64_t m_currentInputOffset{ 0 }; // current offset within uncompressed file data
+	bool m_outputFailed{ false };
 	// uncompressed-to-compressed offset records
 	uint64_t m_numWrittenOffsetRecords{ 0 };
 	std::vector<_ZARCHIVE::CompressionOffsetRecord> m_compressionOffsetRecord;
