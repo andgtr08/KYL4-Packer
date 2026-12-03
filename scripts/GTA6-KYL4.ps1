@@ -1,7 +1,7 @@
 param(
     [string]$SourceDirectory = 'D:\GTA VI',
     [string]$OutputFile,
-    [string]$PackerPath = (Join-Path $PSScriptRoot 'build\Release\KYL4-Packer.exe'),
+    [string]$PackerPath = (Join-Path $PSScriptRoot '..\build\Release\KYL4-Packer.exe'),
     [ValidateRange(3, 12)]
     [int]$Level = 12,
     [ValidateRange(1, 16)]
