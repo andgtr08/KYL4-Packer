@@ -146,7 +146,7 @@ O script exige espaço livre suficiente para o teto configurado, recusa sobrescr
 | --- | --- | --- |
 | `-SourceDirectory` | `D:\GTA VI` | Pasta que será empacotada. |
 | `-OutputFile` | Amostra: `G:\GTA VI.sample.zar`; completo: `G:\GTA VI.zar` | Caminho do archive. O script recusa destinos existentes. |
-| `-PackerPath` | `build\Release\KYL4-Packer.exe` relativo ao script | Caminho para um executável compilado em outro lugar. |
+| `-PackerPath` | `..\build\Release\KYL4-Packer.exe` relativo ao script | Caminho para um executável compilado em outro lugar. |
 | `-Level` | 12 | Nível LZ4 HC, de 3 a 12. |
 | `-Threads` | 16 | Workers de compressão, de 1 a 16. |
 | `-MaxSizeGb` | 280 | Limite de tamanho para o modo completo, de 1 a 280 GB. |
